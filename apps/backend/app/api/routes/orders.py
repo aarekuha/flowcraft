@@ -137,9 +137,12 @@ def get_worker_qr_target(
 @router.get("/{order_id}", response_model=WorkOrderDetail, summary="Get work order")
 def get_order(
     order_id: int,
+    auth_session: AuthenticatedSession = Depends(get_authenticated_session),
     session: Session = Depends(get_session),
 ) -> WorkOrderDetail:
-    return OrderService(session).get_order(order_id)
+    return OrderService(session).get_order(
+        order_id, is_admin="admin" in auth_session.user_roles
+    )
 
 
 @router.get(

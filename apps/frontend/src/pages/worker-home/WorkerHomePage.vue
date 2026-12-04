@@ -675,13 +675,7 @@ const isBrigadierQuantityEditable = computed(
     canEditBrigadierOrderDetails.value &&
     (brigadierModalMode.value === "create" ||
       (brigadierModalMode.value === "manage" &&
-        ((brigadierModalQuantityChangeAllowed.value &&
-          brigadierCurrentOrder.value?.productionStage === "cutting") ||
-          (currentSession.value?.userRoles.includes("admin") &&
-            brigadierCurrentOrder.value?.productionStage === "in_work")) &&
-        brigadierCurrentOrder.value.deletedAtTs === null &&
-        brigadierCurrentOrder.value.completedAtTs === null &&
-        brigadierCurrentOrder.value.qualityControlAtTs === null)),
+        brigadierModalQuantityChangeAllowed.value)),
 );
 const isQualityControlOrderModal = computed(
   () => brigadierModalMode.value === "quality_control",
@@ -1251,14 +1245,12 @@ const brigadierModalDescription = computed(() =>
     ? "В выполненном заказе можно изменить плановую дату сдачи."
     : isQualityControlStageBrigadierOrderModal.value
     ? "На стадии ОТК можно изменить плановую дату, назначения доступны для просмотра."
-    : brigadierModalHasSpentTime.value && isBrigadierQuantityEditable.value
-    ? "По заказу уже есть трудозатраты: можно изменить плановую дату, количество и исполнителей, вид кожи заблокирован."
     : brigadierModalHasSpentTime.value
-    ? "По заказу уже есть трудозатраты: можно изменить плановую дату и исполнителей до передачи в ОТК, вид кожи и количество заблокированы."
+    ? "По заказу уже есть трудозатраты. До передачи в ОТК можно изменить плановую дату и исполнителей. Вид кожи и количество изделий доступны только для просмотра."
     : brigadierModalMode.value === "manage"
     ? isBrigadierQuantityEditable.value
       ? "Можно изменить плановую дату, вид кожи, количество изделий и назначенных исполнителей до передачи в ОТК."
-      : "Можно изменить плановую дату, вид кожи и назначенных исполнителей; количество доступно только на стадии «Крой»."
+      : "Можно изменить плановую дату, вид кожи и назначенных исполнителей. Количество изделий доступно только для просмотра."
     : "Укажите количество изделий, при необходимости плановую дату и распределите исполнителей по операциям.",
 );
 
@@ -5671,6 +5663,7 @@ async function openBrigadierManageOrder(order: WorkOrderSummary) {
       activeLeatherTypes.value.find((item) => item.id === orderDetail.leatherTypeId)
         ?.name ?? "";
     brigadierModalHasSpentTime.value = orderDetail.hasSpentTime;
+    brigadierModalQuantity.value = String(orderDetail.quantity);
     brigadierModalQuantityChangeAllowed.value = orderDetail.quantityChangeAllowed;
     brigadierModalPlannedCompletionDate.value =
       orderDetail.plannedCompletionDate ?? "";

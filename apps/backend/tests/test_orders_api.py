@@ -1952,15 +1952,15 @@ def test_admin_changes_quantity_in_work_without_spent_time(
     assert update_response.json()["quantity"] == 4
 
 
-def test_update_order_quantity_during_cutting_with_active_timer(
+def test_update_order_rejects_quantity_change_after_first_cutting_timer(
     client: TestClient,
     db_session: sessionmaker[Session],
 ) -> None:
     """
-    Проверяем изменение количества во время кроя:
-    - сохранить запрет до и после стадии кроя
-    - запустить таймер операции кроя
-    - изменить количество от имени администратора и бригадира
+    Проверяем блокировку количества после первого таймера кроя:
+    - разрешить изменение количества в крое до запуска таймера
+    - отклонить правку администратора и бригадира при работающем таймере
+    - сохранить блокировку после остановки таймера
     """
     author = create_author_user(client, name="Автор изменения количества")
     worker = create_worker_user(client, name="Закройщик количества")
@@ -2018,6 +2018,10 @@ def test_update_order_quantity_during_cutting_with_active_timer(
     )
     assert cutting_response.status_code == 200
     assert cutting_response.json()["quantity_change_allowed"] is True
+    update_url = f"/api/orders/{order_id}/assignments"
+    update = {"quantity": 4, "estimated_minutes": 240, "assignments": assignments}
+    assert client.put(update_url, json=update).status_code == 200
+    update["quantity"] = 5
 
     timer_session_id: int
     session = db_session()
@@ -2048,16 +2052,9 @@ def test_update_order_quantity_during_cutting_with_active_timer(
     finally:
         session.close()
 
-    update_response = client.put(
-        f"/api/orders/{order_id}/assignments",
-        json={
-            "quantity": 4,
-            "estimated_minutes": 240,
-            "assignments": assignments,
-        },
-    )
-    assert update_response.status_code == 200
-    assert update_response.json()["quantity"] == 4
+    order_detail = client.get(f"/api/orders/{order_id}").json()
+    assert order_detail["quantity_change_allowed"] is False
+    assert client.put(update_url, json=update).status_code == 422
 
     setup_response = client.post(
         "/api/auth/setup-password",
@@ -2068,16 +2065,7 @@ def test_update_order_quantity_during_cutting_with_active_timer(
     )
     assert setup_response.status_code == 200
 
-    brigadier_update_response = client.put(
-        f"/api/orders/{order_id}/assignments",
-        json={
-            "quantity": 5,
-            "estimated_minutes": 300,
-            "assignments": assignments,
-        },
-    )
-    assert brigadier_update_response.status_code == 200
-    assert brigadier_update_response.json()["quantity"] == 5
+    assert client.put(update_url, json=update).status_code == 422
 
     session = db_session()
     try:
@@ -2089,6 +2077,8 @@ def test_update_order_quantity_during_cutting_with_active_timer(
     finally:
         session.close()
 
+    assert client.put(update_url, json=update).status_code == 422
+    assert client.get(f"/api/orders/{order_id}").json()["quantity"] == 4
     in_work_response = client.patch(
         f"/api/orders/{order_id}/production-stage",
         json={"production_stage": "in_work"},
