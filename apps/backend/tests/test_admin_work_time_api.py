@@ -12,7 +12,11 @@ from app.models.product import Product
 from app.models.timer_session import TimerSession
 from app.models.timer_session_audit import TimerSessionAuditLog
 from app.models.user import User
-from app.models.work_order import WorkOrder, WorkOrderTimeAllocation
+from app.models.work_order import (
+    WorkOrder,
+    WorkOrderAssignment,
+    WorkOrderTimeAllocation,
+)
 from app.models.work_shift import WorkShift
 from app.schemas.timer import TimerType
 from app.services.timer_service import TIMER_TYPE_TO_CODE
@@ -222,6 +226,71 @@ def test_admin_creates_updates_and_deletes_operation_time(
         assert actions == ["create", "update", "delete"]
     finally:
         session.close()
+
+
+def test_quantity_lock_follows_current_order_time(
+    client: TestClient, db_session: sessionmaker[Session]
+) -> None:
+    """
+    Проверяем блокировку количества по действующим списаниям:
+    - внести единственное списание и отклонить правку администратора
+    - перенести время и разрешить правку только у исходного заказа
+    - удалить время и разрешить правку у принимающего заказа
+    """
+    worker, source, regular, cutting, _ = _seed_work_time_graph(db_session)
+    with db_session() as session:
+        source_order = session.get(WorkOrder, source)
+        assert source_order is not None
+        target = WorkOrder(
+            order_number="FC-TIME-2", product_id=source_order.product_id,
+            quantity=4, production_stage="in_work", created_at=1, updated_at=1,
+        )
+        session.add(target)
+        session.flush()
+        target_id = target.id
+        session.add(WorkOrderAssignment(
+            work_order_id=target_id, operation_id=cutting, worker_user_id=worker,
+        ))
+        session.commit()
+
+    def check_quantity(order_id: int, allowed: bool) -> None:
+        order_url = f"/api/orders/{order_id}"
+        detail = client.get(order_url).json()
+        assert detail["quantity_change_allowed"] is allowed
+        assignments = [
+            {"operation_id": regular, "worker_user_id": None},
+            {"operation_id": cutting, "worker_user_id": None},
+        ]
+        result = client.put(
+            f"{order_url}/assignments", json={"quantity": 5, "assignments": assignments}
+        )
+        assert result.status_code == (200 if allowed else 422), result.text
+        assert client.get(order_url).json()["quantity"] == (5 if allowed else 4)
+
+    intervals = "/api/admin/work-time/sessions"
+    interval = {
+        "operation_id": cutting,
+        "started_at": _timestamp(20, 10),
+        "ended_at": _timestamp(20, 11),
+    }
+    created = client.post(intervals, json={
+        **interval, "order_id": source, "worker_user_id": worker,
+    })
+    assert created.status_code == 201
+    check_quantity(source, allowed=False)
+    url = f"{intervals}/{created.json()['id']}"
+    moved = client.patch(url, json={
+        **interval, "order_id": target_id,
+        "expected_updated_at": created.json()["updated_at"],
+    })
+    assert moved.status_code == 200
+    check_quantity(source, allowed=True)
+    check_quantity(target_id, allowed=False)
+    assert client.delete(
+        url, params={"expected_updated_at": moved.json()["updated_at"]}
+    ).status_code == 204
+
+    check_quantity(target_id, allowed=True)
 
 
 def test_admin_recalculates_order_start_times_after_deleting_earliest_operation(

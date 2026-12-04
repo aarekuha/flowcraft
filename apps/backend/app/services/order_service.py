@@ -463,10 +463,10 @@ class OrderService:
             WorkOrder.id.desc(),
         ]
 
-    def get_order(self, order_id: int) -> WorkOrderDetail:
+    def get_order(self, order_id: int, *, is_admin: bool = False) -> WorkOrderDetail:
         order = self._get_order_or_404(order_id)
         product = self._get_product_or_404(order.product_id)
-        return self._serialize_order(order, product)
+        return self._serialize_order(order, product, is_admin=is_admin)
 
     def get_order_time_breakdown(self, order_id: int) -> WorkOrderTimeBreakdown:
         order = self._get_order_or_404(order_id)
@@ -1065,12 +1065,17 @@ class OrderService:
         self._validate_order_is_not_deleted(order)
         product = self._get_product_or_404(order.product_id)
         leather_type_id = self._resolve_update_leather_type_id(order, payload)
-        if payload.quantity != order.quantity:
-            self._validate_order_quantity_can_be_changed(order, is_admin=is_admin)
+        quantity_changed = payload.quantity != order.quantity
+        if quantity_changed:
+            self._validate_order_assignments_can_be_changed(order)
+            stage_error = self._quantity_change_stage_error(order, is_admin=is_admin)
+            if stage_error:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=stage_error,
+                )
         attributes_changed = leather_type_id != order.leather_type_id
-        queue_attributes_changed = (
-            attributes_changed or payload.quantity != order.quantity
-        )
+        queue_attributes_changed = attributes_changed or quantity_changed
         assignments_changed = self._order_assignments_changed(order, payload)
 
         if attributes_changed:
@@ -1098,8 +1103,28 @@ class OrderService:
                 payload.assignments,
             )
 
+        if quantity_changed:
+            updated_id = self.session.scalar(
+                update(WorkOrder)
+                .where(
+                    WorkOrder.id == order.id,
+                    WorkOrder.quantity == order.quantity,
+                    WorkOrder.production_stage == order.production_stage,
+                    WorkOrder.deleted_at.is_(None),
+                    WorkOrder.quality_control_at.is_(None),
+                    WorkOrder.completed_at.is_(None),
+                    ~self._spent_time_exists(order.id),
+                )
+                .values(quantity=payload.quantity)
+                .returning(WorkOrder.id)
+                .execution_options(synchronize_session=False)
+            )
+            if updated_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Изменение количества изделий для этого заказа недоступно.",
+                )
         order.leather_type_id = leather_type_id
-        order.quantity = payload.quantity
         order.estimated_minutes = payload.estimated_minutes
         order.updated_at = self._now_ts()
         self._sync_assignments(order, payload.assignments)
@@ -1110,7 +1135,7 @@ class OrderService:
 
         self.session.commit()
         self.session.refresh(order)
-        return self.get_order(order.id)
+        return self.get_order(order.id, is_admin=is_admin)
 
     def update_order_status(
         self,
@@ -1858,25 +1883,19 @@ class OrderService:
                 detail="Order cannot be changed after time has been spent.",
             )
 
-    def _validate_order_quantity_can_be_changed(
-        self, order: WorkOrder, *, is_admin: bool = False
-    ) -> None:
-        self._validate_order_assignments_can_be_changed(order)
+    def _quantity_change_stage_error(
+        self, order: WorkOrder, *, is_admin: bool
+    ) -> str | None:
         if (
             is_admin
             and order.production_stage == WorkOrderProductionStage.IN_WORK.value
         ):
-            return
+            return None
         if order.production_stage != WorkOrderProductionStage.CUTTING.value:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Order quantity can only be changed during cutting stage.",
-            )
+            return "Order quantity can only be changed during cutting stage."
         if order.sewing_started_at is not None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Order quantity cannot be changed after sewing has started.",
-            )
+            return "Order quantity cannot be changed after sewing has started."
+        return None
 
     def _order_assignments_changed(
         self,
@@ -1933,31 +1952,13 @@ class OrderService:
             )
 
     def _order_has_spent_time(self, order_id: int) -> bool:
-        active_session_exists = self.session.scalar(
-            select(
-                exists().where(
-                    TimerSession.order_id == order_id,
-                    TimerSession.timer_type_code
-                    == TIMER_TYPE_TO_CODE[TimerType.OPERATION],
-                    TimerSession.ended_at.is_(None),
-                    TimerSession.deleted_at.is_(None),
-                )
-            )
-        )
-        effective_time = build_effective_operation_time_subquery()
-        completed_time_exists = self.session.scalar(
-            select(
-                exists()
-                .select_from(effective_time)
-                .where(
-                    effective_time.c.order_id == order_id,
-                    effective_time.c.elapsed_ms > 0,
-                )
-            )
-        )
-        return bool(active_session_exists or completed_time_exists)
+        return bool(self.session.scalar(select(self._spent_time_exists(order_id))))
 
-    def _build_spent_time_subquery(self) -> Any:
+    def _spent_time_exists(self, order_id: int) -> ColumnElement[bool]:
+        spent_orders = self._spent_order_ids()
+        return exists().where(spent_orders.c.order_id == order_id)
+
+    def _spent_order_ids(self) -> Any:
         effective_time = build_effective_operation_time_subquery()
         active_orders = select(TimerSession.order_id.label("order_id")).where(
             TimerSession.order_id.is_not(None),
@@ -1968,7 +1969,10 @@ class OrderService:
         completed_orders = select(effective_time.c.order_id.label("order_id")).where(
             effective_time.c.elapsed_ms > 0
         )
-        spent_orders = union_all(active_orders, completed_orders).subquery()
+        return union_all(active_orders, completed_orders).subquery()
+
+    def _build_spent_time_subquery(self) -> Any:
+        spent_orders = self._spent_order_ids()
         return (
             select(
                 spent_orders.c.order_id,
@@ -2291,6 +2295,7 @@ class OrderService:
         order: WorkOrder,
         product: Product,
         *,
+        is_admin: bool = False,
         assignment_worker_user_id: int | None = None,
         assignment_worker_status_filter: WorkerAssignmentStatusFilter | None = None,
     ) -> WorkOrderDetail:
@@ -2314,6 +2319,14 @@ class OrderService:
             )
         ]
 
+        has_spent_time = self._order_has_spent_time(order.id)
+        quantity_change_allowed = (
+            order.deleted_at is None
+            and order.completed_at is None
+            and order.quality_control_at is None
+            and self._quantity_change_stage_error(order, is_admin=is_admin) is None
+            and not has_spent_time
+        )
         return WorkOrderDetail(
             id=order.id,
             order_number=order.order_number,
@@ -2337,11 +2350,8 @@ class OrderService:
             estimated_minutes=order.estimated_minutes,
             total_spent_seconds=order.total_spent_seconds,
             cutting_spent_seconds=order.cutting_spent_seconds,
-            has_spent_time=self._order_has_spent_time(order.id),
-            quantity_change_allowed=(
-                order.production_stage == WorkOrderProductionStage.CUTTING.value
-                and order.sewing_started_at is None
-            ),
+            has_spent_time=has_spent_time,
+            quantity_change_allowed=quantity_change_allowed,
             created_at=order.created_at,
             updated_at=order.updated_at,
             production_stage=order.production_stage,
