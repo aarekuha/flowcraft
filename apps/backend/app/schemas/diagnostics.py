@@ -1,7 +1,52 @@
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+TimerControl = Annotated[
+    str,
+    Field(pattern=(
+        r"^(worker:(preparation|break|idle|operation:[0-9]+:[0-9]+)"
+        r"|group:[0-9]+|confirm|continue|dialog|other)$"
+    ), max_length=80),
+]
+
+
+class ControlPosition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target: TimerControl
+    x: int
+    y: int
+    width: int = Field(ge=0)
+    height: int = Field(ge=0)
+    visible: bool
+
+
+class TimerView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scroll_y: int
+    requested_y: int | None = None
+    filter: Literal["in_work", "hidden", "completed"]
+    first_visible: ControlPosition | None = None
+    selected: ControlPosition | None = None
+    preparation: ControlPosition | None = None
+    active: ControlPosition | None = None
+    highlighted: TimerControl | None = None
+    at_click_point: TimerControl | None = None
+    expanded_orders: list[int] = Field(default_factory=list, max_length=100)
+    expanded_count: int = Field(ge=0)
+
+
+class Viewport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    width: int = Field(ge=0)
+    height: int = Field(ge=0)
+    scale: float = Field(gt=0, allow_inf_nan=False)
+    offset_x: int
+    offset_y: int
+    orientation: Literal["portrait", "landscape"]
+    visible: bool
+    online: bool
 
 
 class DiagnosticEvent(BaseModel):
@@ -17,7 +62,46 @@ class DiagnosticEvent(BaseModel):
         "online",
         "offline",
         "page_open",
+        "page_context",
+        "timer_pointer",
+        "timer_decision",
+        "timer_view",
+        "timer_command",
     ]
+    page_id: UUID | None = None
+    seq: int | None = Field(default=None, ge=1)
+    elapsed_ms: int | None = Field(default=None, ge=0)
+    action_id: int | None = Field(default=None, ge=1)
+    gesture_id: int | None = Field(default=None, ge=1)
+    phase: Literal[
+        "down", "up", "cancel", "click", "opened", "confirmed", "continued",
+        "dismissed", "invalidated", "before_refresh", "loading", "refreshed",
+        "restored", "rendered", "sent", "applied", "discarded", "visibility",
+        "resize", "orientation", "pageshow", "pagehide",
+    ] | None = None
+    source: Literal[
+        "button", "confirmation", "refresh", "start_day", "end_day", "assignment",
+    ] | None = None
+    reason: Literal[
+        "no_shift", "busy", "active", "unavailable", "dialog_open",
+    ] | None = None
+    input_type: Literal[
+        "touch", "mouse", "pen", "keyboard", "unknown",
+    ] | None = None
+    x: int | None = None
+    y: int | None = None
+    scroll_y: int | None = None
+    hit: TimerControl | None = None
+    target: TimerControl | None = None
+    previous: TimerControl | None = None
+    view: TimerView | None = None
+    viewport: Viewport | None = None
+    browser: str | None = Field(
+        default=None, pattern=r"^[A-Za-z]+(/[0-9]{1,6})?$", max_length=40
+    )
+    build: str | None = Field(
+        default=None, max_length=80, pattern=r"^[a-zA-Z0-9._-]+$"
+    )
     path: str | None = Field(
         default=None, max_length=200, pattern=r"^/api/[a-zA-Z0-9/_-]+$"
     )

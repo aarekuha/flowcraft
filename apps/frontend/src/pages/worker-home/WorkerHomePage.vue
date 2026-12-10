@@ -140,7 +140,9 @@ import {
 } from "@/shared/lib/assignmentSkills";
 import { getPlanningForecastLabel, getPlanningForecastHint } from "@/shared/lib/productionPlanning";
 
-import { acknowledgeDiagnosticReport, diagnosticUser, prepareDiagnosticReport, recordDiagnostic, setDiagnosticUser } from "@/shared/lib/diagnostics";
+import { captureTimerInput, newTimerAction, traceTimer, traceTimerView, type TimerAction } from "@/shared/lib/timerDiagnostics";
+import type { DiagnosticEvent } from "@/shared/lib/diagnostics";
+import { acknowledgeDiagnosticReport, diagnosticUser, prepareDiagnosticReport, setDiagnosticUser } from "@/shared/lib/diagnostics";
 import { apiFetch as diagnosticFetch } from "@/shared/api/http";
 
 type TabId =
@@ -594,6 +596,17 @@ const workerTimerRequests = createWorkerTimerRequests((busy) => {
   workerTimerSubmitting.value = busy;
 });
 const workerDayStartedAt = ref<number | null>(null);
+const serverActiveTimer = ref<WorkerTimerApiState["activeTimer"]>(null);
+const preparationConfirm = ref<{
+  action: TimerAction;
+  operation: string;
+  startedAt: number;
+  label?: string;
+  orderNumber?: string;
+} | null>(null);
+const preparationDialog = ref<HTMLDialogElement | null>(null);
+const timerInput = captureTimerInput(() => preparationConfirm.value?.action);
+watch(preparationDialog, dialog => dialog?.showModal(), { flush: "post" });
 const isWorkerDayEndConfirmOpen = ref(false);
 const workerAssignmentStatusConfirm = ref<WorkerAssignmentStatusConfirm | null>(null);
 const activeWorkerTimerId = ref<string | null>(null);
@@ -1688,6 +1701,7 @@ const statisticsIdleMax = computed(() =>
 );
 
 onMounted(async () => {
+  timerInput.attach();
   await initializePage();
   syncProductionPlanningPolling();
   updateSmartphoneViewport();
@@ -1700,6 +1714,7 @@ onMounted(async () => {
 });
 
 watch(activeTab, (value) => {
+  if (value !== "worker") closePreparationConfirm("invalidated");
   storeTab(ACTIVE_TAB_STORAGE_KEY, value);
   if (value === "worker" && !authInitializing.value && canLoadWorkerWorkspace()) {
     void loadWorkerWorkspace();
@@ -1841,6 +1856,7 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  timerInput.detach();
   workerTimerRequests.reset();
   workerAssignmentsRequestId += 1;
   closeWorkerQrScanner();
@@ -2752,23 +2768,34 @@ async function loadWorkerWorkspace() {
     return;
   }
 
-  const assignmentsLoaded = await loadWorkerAssignments();
+  const action = newTimerAction("refresh");
+  const assignmentsLoaded = await loadWorkerAssignments(action);
   if (assignmentsLoaded) {
-    await loadWorkerTimerState();
+    await loadWorkerTimerState(action);
     await focusWorkerOrderFromRoute();
   }
 }
 
-async function loadWorkerAssignments(): Promise<boolean> {
+function recordWorkerView(action: TimerAction, phase: DiagnosticEvent["phase"], requestedY?: number) {
+  traceTimerView(action, phase, workerAssignmentStatusFilter.value, workerGroupExpanded.value,
+    activeWorkerTimerId.value, requestedY);
+}
+
+async function loadWorkerAssignments(action = newTimerAction("refresh")): Promise<boolean> {
+  recordWorkerView(action, "before_refresh");
   const requestId = ++workerAssignmentsRequestId;
   workerAssignmentsLoading.value = true;
   workerAssignmentsError.value = "";
 
+  void nextTick(() => {
+    if (requestId === workerAssignmentsRequestId && workerAssignmentsLoading.value) recordWorkerView(action, "loading");
+  });
+
   try {
     const qrTarget = workerQrRouteTarget.value;
     const assignedOrders = qrTarget
-      ? (await fetchWorkerOrdersByQr(qrTarget)).orders
-      : await fetchWorkerAssignedWorkOrders(workerAssignmentStatusFilter.value);
+      ? (await fetchWorkerOrdersByQr(qrTarget, action.id)).orders
+      : await fetchWorkerAssignedWorkOrders(workerAssignmentStatusFilter.value, action.id);
 
     if (requestId !== workerAssignmentsRequestId) {
       return false;
@@ -2793,16 +2820,19 @@ async function loadWorkerAssignments(): Promise<boolean> {
   } finally {
     if (requestId === workerAssignmentsRequestId) {
       workerAssignmentsLoading.value = false;
+      void nextTick(() => {
+        if (requestId === workerAssignmentsRequestId) recordWorkerView(action, "refreshed");
+      });
     }
   }
 }
 
-async function loadWorkerTimerState() {
+async function loadWorkerTimerState(action = newTimerAction("refresh")) {
   const timerRequest = workerTimerRequests.beginRead();
 
   try {
-    const state = await fetchWorkerTimerState();
-    if (timerRequest.isCurrent()) applyWorkerTimerApiState(state);
+    const state = await fetchWorkerTimerState(action.id);
+    acceptWorkerTimerState(state, action, timerRequest.isCurrent());
   } catch (error) {
     if (!timerRequest.isCurrent()) return;
     if (isUnauthorizedError(error)) {
@@ -3262,6 +3292,8 @@ function syncWorkerTimers(definitions: WorkerTimerDefinition[]) {
 }
 
 function resetWorkerTimerState() {
+  closePreparationConfirm("invalidated");
+  serverActiveTimer.value = null;
   workerTimerRequests.reset();
   workerAssignmentsRequestId += 1;
   workerDayStartedAt.value = null;
@@ -3319,13 +3351,23 @@ function getTimerIdForApiTarget(target: {
   }
 }
 
-function applyWorkerTimerApiState(state: WorkerTimerApiState) {
-  recordDiagnostic({ kind: "timer_state",
+function acceptWorkerTimerState(state: WorkerTimerApiState, action: TimerAction, current: boolean) {
+  traceTimer(action, { kind: "timer_state", phase: current ? "applied" : "discarded",
+    previous: serverActiveTimer.value ? getTimerIdForApiTarget(serverActiveTimer.value) ?? undefined : undefined,
     timer_type: state.activeTimer?.timerType,
     order_id: state.activeTimer?.orderId ?? undefined,
     operation_id: state.activeTimer?.operationId ?? undefined,
     timer_started_at: state.activeTimer?.startedAtTs,
   });
+  if (!current) return false;
+  applyWorkerTimerApiState(state);
+  void nextTick(() => recordWorkerView(action, "rendered"));
+  return true;
+}
+
+function applyWorkerTimerApiState(state: WorkerTimerApiState) {
+  serverActiveTimer.value = state.activeTimer;
+  if (preparationConfirm.value && !preparationSourceCurrent()) closePreparationConfirm("invalidated");
   const now = Date.now();
   const nextTimers: Record<string, WorkerTimerState> = {};
 
@@ -3368,6 +3410,12 @@ function applyWorkerTimerApiState(state: WorkerTimerApiState) {
 
 function handleWindowKeydown(event: KeyboardEvent) {
   if (event.key !== "Escape" || event.defaultPrevented || event.repeat) {
+    return;
+  }
+
+  if (preparationConfirm.value) {
+    event.preventDefault();
+    closePreparationConfirm("dismissed");
     return;
   }
 
@@ -3473,14 +3521,14 @@ async function startWorkerDay() {
     return;
   }
 
+  const action = newTimerAction("start_day");
   const timerRequest = workerTimerRequests.beginMutation();
   workerAssignmentsError.value = "";
 
   try {
-    const state = await startWorkerDayApi();
-    if (!timerRequest.isCurrent()) return;
-    applyWorkerTimerApiState(state);
-    await loadWorkerAssignments();
+    const state = await startWorkerDayApi(action.id);
+    if (!acceptWorkerTimerState(state, action, timerRequest.isCurrent())) return;
+    await loadWorkerAssignments(action);
   } catch (error) {
     if (!timerRequest.isCurrent()) return;
     if (isUnauthorizedError(error)) {
@@ -3552,14 +3600,14 @@ async function endWorkerDay() {
     return;
   }
 
+  const action = newTimerAction("end_day");
   const timerRequest = workerTimerRequests.beginMutation();
   workerAssignmentsError.value = "";
 
   try {
-    const state = await endWorkerDayApi();
-    if (!timerRequest.isCurrent()) return;
-    applyWorkerTimerApiState(state);
-    await loadWorkerAssignments();
+    const state = await endWorkerDayApi(action.id);
+    if (!acceptWorkerTimerState(state, action, timerRequest.isCurrent())) return;
+    await loadWorkerAssignments(action);
     closeWorkerDayEndConfirm();
   } catch (error) {
     if (!timerRequest.isCurrent()) return;
@@ -3576,28 +3624,65 @@ async function endWorkerDay() {
   }
 }
 
-async function activateWorkerTimer(timerId: string) {
-  recordDiagnostic({ kind: "timer_click",
+function preparationSourceCurrent() {
+  const pending = preparationConfirm.value;
+  const active = serverActiveTimer.value;
+  return !!pending && !!active && active.timerType === "operation"
+    && pending.operation === getTimerIdForApiTarget(active) && pending.startedAt === active.startedAtTs
+    && pending.action.owner === diagnosticUser();
+}
+
+function closePreparationConfirm(phase: "continued" | "dismissed" | "invalidated" | "confirmed") {
+  const pending = preparationConfirm.value;
+  if (!pending) return;
+  traceTimer(pending.action, { kind: "timer_decision", phase, previous: pending.operation });
+  preparationDialog.value?.close();
+  preparationConfirm.value = null;
+}
+
+async function confirmPreparation() {
+  const pending = preparationConfirm.value;
+  if (!pending || workerTimerSubmitting.value) return;
+  if (!preparationSourceCurrent() || workerDayStartedAt.value === null) {
+    closePreparationConfirm("invalidated");
+    return;
+  }
+  closePreparationConfirm("confirmed");
+  await switchSelectedTimer(workerTimers.value[PREPARATION_TIMER_ID], { ...pending.action, source: "confirmation" });
+}
+
+async function activateWorkerTimer(timerId: string, event?: MouseEvent) {
+  const action = timerInput.actionFor(event) ?? newTimerAction("button", timerId);
+  const timer = workerTimers.value[timerId];
+  const active = serverActiveTimer.value;
+  const previous = active ? getTimerIdForApiTarget(active) ?? undefined : undefined;
+  let reason: DiagnosticEvent["reason"];
+  if (preparationConfirm.value) reason = "dialog_open";
+  else if (workerDayStartedAt.value === null) reason = "no_shift";
+  else if (workerTimerSubmitting.value) reason = "busy";
+  else if (previous === timerId) reason = "active";
+  else if (!timer || timer.assignmentStatus === "hidden" || timer.assignmentStatus === "completed") reason = "unavailable";
+  traceTimer(action, { kind: "timer_click", previous, reason, blocked: !!reason,
     order_id: parseOrderIdFromTimerId(timerId) ?? undefined,
     operation_id: parseOperationIdFromTimerId(timerId) ?? undefined,
-    timer_type: workerTimers.value[timerId]?.kind,
-    blocked: workerDayStartedAt.value === null || workerTimerSubmitting.value || activeWorkerTimerId.value === timerId,
+    timer_type: timer?.kind,
   });
-  if (workerDayStartedAt.value === null || workerTimerSubmitting.value) {
+  recordWorkerView(action, "click");
+  if (reason) return;
+  if (timer.kind === "preparation" && active?.timerType === "operation" && previous) {
+    const operation = workerTimers.value[previous];
+    preparationConfirm.value = {
+      action, operation: previous, startedAt: active.startedAtTs,
+      label: operation?.label, orderNumber: operation?.orderNumber,
+    };
+    traceTimer(action, { kind: "timer_decision", phase: "opened", previous });
     return;
   }
+  await switchSelectedTimer(timer, action);
+}
 
-  const timer = workerTimers.value[timerId];
-
-  if (
-    !timer ||
-    activeWorkerTimerId.value === timerId ||
-    timer.assignmentStatus === "hidden" ||
-    timer.assignmentStatus === "completed"
-  ) {
-    return;
-  }
-
+async function switchSelectedTimer(timer: WorkerTimerDefinition, action: TimerAction) {
+  const timerId = timer.id;
   const shouldPreserveScroll = isSmartphoneViewport.value && timer.kind === "operation";
   const previousScrollY = shouldPreserveScroll ? window.scrollY : null;
 
@@ -3605,17 +3690,21 @@ async function activateWorkerTimer(timerId: string) {
   workerAssignmentsError.value = "";
 
   try {
+    traceTimer(action, { kind: "timer_command", phase: "sent", timer_type: timer.kind,
+      previous: serverActiveTimer.value ? getTimerIdForApiTarget(serverActiveTimer.value) ?? undefined : undefined });
     const state = await switchWorkerTimer(timer.kind, {
+      actionId: action.id,
       orderId: parseOrderIdFromTimerId(timerId),
       operationId: parseOperationIdFromTimerId(timerId),
     });
-    if (!timerRequest.isCurrent()) return;
-    applyWorkerTimerApiState(state);
-    await loadWorkerAssignments();
+    if (!acceptWorkerTimerState(state, action, timerRequest.isCurrent())) return;
+    await loadWorkerAssignments(action);
     if (previousScrollY !== null) {
       await nextTick();
+      if (!timerRequest.isCurrent()) return;
       window.scrollTo({ top: previousScrollY, behavior: "auto" });
       (document.activeElement as HTMLElement | null)?.blur?.();
+      recordWorkerView(action, "restored", previousScrollY);
     }
   } catch (error) {
     if (!timerRequest.isCurrent()) return;
@@ -3906,23 +3995,23 @@ async function setWorkerAssignmentStatus(
     activeWorkerTimerId.value === timer.id &&
     isWorkerDayActive.value;
 
+  const action = newTimerAction("assignment", timer.id);
   const timerRequest = workerTimerRequests.beginMutation();
   workerAssignmentsError.value = "";
 
   try {
     if (shouldSwitchActiveTimerToBreak) {
-      const state = await switchWorkerTimer("break");
-      if (!timerRequest.isCurrent()) return;
-      applyWorkerTimerApiState(state);
+      traceTimer(action, { kind: "timer_command", phase: "sent", previous: timer.id, target: BREAK_TIMER_ID, timer_type: "break" });
+      const state = await switchWorkerTimer("break", { actionId: action.id });
+      if (!acceptWorkerTimerState(state, action, timerRequest.isCurrent())) return;
     }
 
-    await updateWorkerAssignmentStatus(timer.assignmentId, status);
+    await updateWorkerAssignmentStatus(timer.assignmentId, status, action.id);
     if (!timerRequest.isCurrent()) return;
-    await loadWorkerAssignments();
+    await loadWorkerAssignments(action);
     if (!timerRequest.isCurrent()) return;
-    const state = await fetchWorkerTimerState();
-    if (!timerRequest.isCurrent()) return;
-    applyWorkerTimerApiState(state);
+    const state = await fetchWorkerTimerState(action.id);
+    if (!acceptWorkerTimerState(state, action, timerRequest.isCurrent())) return;
     workerAssignmentStatusConfirm.value = null;
   } catch (error) {
     if (!timerRequest.isCurrent()) return;
@@ -6954,7 +7043,7 @@ async function handleResetUserPassword(user: UserRecord) {
       </nav>
 
       <section v-if="activeTab === 'worker'">
-        <article class="constructor-panel worker-panel">
+        <article class="constructor-panel worker-panel" data-timer-surface>
           <div class="panel-head worker-panel__head">
             <div>
               <h2>Учет времени исполнителя</h2>
@@ -7031,7 +7120,8 @@ async function handleResetUserPassword(user: UserRecord) {
                 class="worker-timer-button"
                 :class="{ 'worker-timer-button--active': isWorkerTimerActive(timer.id) }"
                 :disabled="!isWorkerDayActive || workerTimerSubmitting"
-                @click="void activateWorkerTimer(timer.id)"
+                :data-timer-control="timer.id"
+                @click="void activateWorkerTimer(timer.id, $event)"
               >
                 <span class="worker-timer-button__heading">
                   <span
@@ -7052,7 +7142,8 @@ async function handleResetUserPassword(user: UserRecord) {
                 class="worker-timer-button worker-timer-button--secondary"
                 :class="{ 'worker-timer-button--active': isWorkerTimerActive(workerIdleTimer.id) }"
                 :disabled="!isWorkerDayActive || workerTimerSubmitting"
-                @click="void activateWorkerTimer(workerIdleTimer.id)"
+                :data-timer-control="workerIdleTimer.id"
+                @click="void activateWorkerTimer(workerIdleTimer.id, $event)"
               >
                 <span class="worker-timer-button__heading">
                   <span
@@ -7157,6 +7248,7 @@ async function handleResetUserPassword(user: UserRecord) {
                 <button
                   type="button"
                   class="worker-group__head"
+                  :data-timer-control="'group:' + group.groupKey"
                   @click="toggleWorkerGroup(group.groupKey)"
                 >
                   <span class="worker-group__title">
@@ -7193,7 +7285,8 @@ async function handleResetUserPassword(user: UserRecord) {
                         workerTimerSubmitting ||
                         timer.assignmentStatus !== 'in_work'
                       "
-                      @click="void activateWorkerTimer(timer.id)"
+                      :data-timer-control="timer.id"
+                      @click="void activateWorkerTimer(timer.id, $event)"
                     >
                       <span class="worker-timer-button__meta">
                         <span class="worker-timer-button__heading">
@@ -11453,6 +11546,32 @@ async function handleResetUserPassword(user: UserRecord) {
       </section>
     </div>
 
+    <dialog
+      v-if="preparationConfirm"
+      ref="preparationDialog"
+      class="modal-backdrop preparation-dialog"
+      aria-labelledby="preparation-title"
+      aria-describedby="preparation-description"
+      data-timer-surface
+      data-timer-control="dialog"
+      @click.self="closePreparationConfirm('dismissed')"
+      @cancel.prevent="closePreparationConfirm('dismissed')"
+    >
+      <section class="confirm-modal card-shell">
+        <h2 id="preparation-title">Перейти на подготовку?</h2>
+        <p id="preparation-description" class="confirm-modal__description">
+          Таймер операции<span v-if="preparationConfirm.label"> «{{ preparationConfirm.label }}»</span><span
+            v-if="preparationConfirm.orderNumber"> по заказу № {{ preparationConfirm.orderNumber }}</span> остановится.
+        </p>
+        <div class="confirm-modal__actions card-actions">
+          <button type="button" class="ghost-button fc-button fc-button--ghost" autofocus
+            data-timer-control="continue" @click="closePreparationConfirm('continued')">Продолжить работу</button>
+          <button type="button" class="primary-button fc-button fc-button--primary"
+            data-timer-control="confirm" :disabled="workerTimerSubmitting" @click="void confirmPreparation()">Перейти на подготовку</button>
+        </div>
+      </section>
+    </dialog>
+
     <div
       v-if="isWorkerDayEndConfirmOpen"
       class="modal-backdrop"
@@ -13187,6 +13306,17 @@ h2 {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.preparation-dialog {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  color: inherit;
 }
 
 .confirm-modal {

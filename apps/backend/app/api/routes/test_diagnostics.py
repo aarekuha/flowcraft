@@ -148,3 +148,37 @@ def test_upload_rejects_invalid_report(
     assert "must-not-store" not in response.text
     client.cookies.set(SESSION_COOKIE_NAME, "admin")
     assert client.get("/api/diagnostics/reports").json() == []
+
+
+def test_extended_timer_trace_survives_upload(
+    client: TestClient, payload: dict
+) -> None:
+    """
+    Проверяем передачу расширенной диагностики:
+    - связать касание, положение кнопки и решение одним действием
+    - получить сохранённые события без потери координат и порядка
+    """
+    common = {
+        "at": payload["captured_at"],
+        "page_id": str(uuid4()),
+        "action_id": 7,
+    }
+    events = [
+        dict(common, kind="timer_pointer", seq=1, phase="down", gesture_id=8,
+             input_type="touch", hit="worker:preparation", x=38, y=250),
+        dict(common, kind="timer_view", seq=2, phase="loading", view={
+            "scroll_y": 130, "filter": "in_work", "expanded_orders": [10],
+            "expanded_count": 1, "at_click_point": "worker:preparation",
+            "preparation": {"target": "worker:preparation", "x": 20, "y": 220,
+                            "width": 220, "height": 55, "visible": True},
+        }),
+        dict(common, kind="timer_decision", seq=3, phase="continued",
+             previous="worker:operation:10:20"),
+    ]
+    payload["events"] = events
+    response = client.post("/api/diagnostics/reports", json=payload)
+    assert response.status_code == 200
+    client.cookies.set(SESSION_COOKIE_NAME, "admin")
+    report_id = response.json()["id"]
+    report = client.get(f"/api/diagnostics/reports/{report_id}").json()
+    assert report["report"]["events"] == events

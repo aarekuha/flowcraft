@@ -60,22 +60,22 @@ type TimerSwitchPayload = {
   operation_id?: number;
 };
 
-export async function fetchWorkerTimerState(): Promise<WorkerTimerApiState> {
-  const response = await apiFetch("/api/timers/state");
+export async function fetchWorkerTimerState(actionId?: number): Promise<WorkerTimerApiState> {
+  const response = await apiFetch("/api/timers/state", undefined, actionId);
   return handleJsonResponse<WorkerTimerApiStateApi>(response).then(mapWorkerTimerState);
 }
 
-export async function startWorkerDay(): Promise<WorkerTimerApiState> {
+export async function startWorkerDay(actionId?: number): Promise<WorkerTimerApiState> {
   const response = await apiFetch("/api/timers/start-day", {
     method: "POST",
-  });
+  }, actionId);
   return handleJsonResponse<WorkerTimerApiStateApi>(response).then(mapWorkerTimerState);
 }
 
-export async function endWorkerDay(): Promise<WorkerTimerApiState> {
+export async function endWorkerDay(actionId?: number): Promise<WorkerTimerApiState> {
   const response = await apiFetch("/api/timers/end-day", {
     method: "POST",
-  });
+  }, actionId);
   return handleJsonResponse<WorkerTimerApiStateApi>(response).then(mapWorkerTimerState);
 }
 
@@ -84,6 +84,7 @@ export async function switchWorkerTimer(
   options?: {
     orderId?: number | null;
     operationId?: number | null;
+    actionId?: number;
   },
 ): Promise<WorkerTimerApiState> {
   const payload: TimerSwitchPayload = {
@@ -103,7 +104,7 @@ export async function switchWorkerTimer(
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
-  });
+  }, options?.actionId);
 
   return handleJsonResponse<WorkerTimerApiStateApi>(response).then(mapWorkerTimerState);
 }

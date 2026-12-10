@@ -72,7 +72,7 @@ def upload_report(
         user_id=auth.user_id,
         report_key=key,
         created_at=now,
-        payload=payload.model_dump(mode="json"),
+        payload=payload.model_dump(mode="json", exclude_none=True),
     )
     session.add(report)
     session.execute(

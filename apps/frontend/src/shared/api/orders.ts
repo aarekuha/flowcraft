@@ -392,10 +392,11 @@ export async function fetchWorkOrderTimeBreakdown(
 
 export async function fetchWorkerAssignedWorkOrders(
   status: WorkerAssignmentStatus = "in_work",
+  actionId?: number,
 ): Promise<WorkOrderDetail[]> {
   const searchParams = new URLSearchParams({ status });
   const response = await apiFetch(
-    `/api/orders/worker-assignments?${searchParams.toString()}`,
+    `/api/orders/worker-assignments?${searchParams.toString()}`, undefined, actionId,
   );
   return handleJsonResponse<WorkOrderDetailApi[]>(response).then((orders) =>
     orders.map(mapWorkOrderDetail),
@@ -405,7 +406,7 @@ export async function fetchWorkerAssignedWorkOrders(
 export async function fetchWorkerOrdersByQr(params: {
   orderReference?: string;
   legacyOrderId?: number;
-}): Promise<WorkOrderQrTarget> {
+}, actionId?: number): Promise<WorkOrderQrTarget> {
   const searchParams = new URLSearchParams();
   if (params.orderReference) {
     searchParams.set("order_reference", params.orderReference);
@@ -414,7 +415,7 @@ export async function fetchWorkerOrdersByQr(params: {
     searchParams.set("legacy_order_id", String(params.legacyOrderId));
   }
   const response = await apiFetch(
-    `/api/orders/worker-assignments/qr-target?${searchParams.toString()}`,
+    `/api/orders/worker-assignments/qr-target?${searchParams.toString()}`, undefined, actionId,
   );
   return handleJsonResponse<WorkOrderQrTargetApi>(response).then((target) => ({
     orderReference: target.order_reference,
@@ -478,6 +479,7 @@ export async function mergeWorkOrders(
 export async function updateWorkerAssignmentStatus(
   assignmentId: number,
   status: WorkerAssignmentStatus,
+  actionId?: number,
 ): Promise<WorkOrderDetail> {
   const response = await apiFetch(
     `/api/orders/worker-assignments/${assignmentId}/status`,
@@ -488,6 +490,7 @@ export async function updateWorkerAssignmentStatus(
       },
       body: JSON.stringify({ status }),
     },
+    actionId,
   );
 
   return handleJsonResponse<WorkOrderDetailApi>(response).then(mapWorkOrderDetail);
