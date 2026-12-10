@@ -11,6 +11,8 @@ const sourceText = fs.readFileSync(new URL('./WorkerHomePage.vue', import.meta.u
 const source = ts.createSourceFile('worker.ts', sourceText, ts.ScriptTarget.Latest, true);
 const names = new Set([
   'loadWorkerWorkspace', 'loadWorkerAssignments', 'loadWorkerTimerState',
+  'recordWorkerView', 'switchSelectedTimer', 'acceptWorkerTimerState', 'preparationSourceCurrent',
+  'closePreparationConfirm', 'confirmPreparation',
   'activateWorkerTimer', 'applyWorkerTimerApiState', 'syncWorkerTimers',
   'resetWorkerTimerState', 'getTimerIdForApiTarget',
   'parseOrderIdFromTimerId', 'parseOperationIdFromTimerId',
@@ -22,7 +24,15 @@ const functions = source.statements
 function createWorkspace() {
   const setup = `
     const {ref,computed,watch,nextTick} = vue;
-    const recordDiagnostic=()=>{};
+    const events=[];
+    const traceTimer=(action,event)=>events.push({action:action.id,...event});
+    const diagnosticUser=()=>1;
+    let actionNumber=0;
+    const newTimerAction=(source,target)=>({id:++actionNumber,source,target,owner:1});
+    const timerInput={actionFor:()=>undefined};
+    const preparationConfirm=ref(null),preparationDialog=ref(null),serverActiveTimer=ref(null);
+    const workerGroupExpanded=ref({});
+    const traceTimerView=()=>{};
     const PREPARATION_TIMER_ID='preparation', BREAK_TIMER_ID='break', IDLE_TIMER_ID='idle';
     const operationId='worker:operation:492:518';
     const base=[{id:'preparation',kind:'preparation'},{id:'break',kind:'break'},{id:'idle',kind:'idle'}];
@@ -48,7 +58,7 @@ function createWorkspace() {
     applyWorkerTimerApiState(breakState);
     ({loadWorkerWorkspace,activateWorkerTimer,resetWorkerTimerState,controls,
       workerTimerSubmitting,workerAssignmentsError,activeWorkerTimerId,workerTimers,
-      operationId,breakState,operationState,stop});
+      operationId,breakState,operationState,stop,preparationConfirm,confirmPreparation,closePreparationConfirm,events,applyWorkerTimerApiState});
   `;
   const code = ts.transpileModule(setup + functions + expose, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
@@ -142,5 +152,49 @@ test('discarded session response cannot unlock or overwrite new session', async 
     w.controls.reads[1].resolve(w.breakState); await current;
     assert.equal(w.activeWorkerTimerId.value, 'break');
     assert.equal(w.workerTimerSubmitting.value, false);
+  } finally { w.stop(); }
+});
+
+test('confirms operation to preparation once and retains work on cancellation', async function testPreparationDecision() {
+  `Проверяем переход с операции на подготовку:
+  - продолжить операцию при отмене
+  - отправить запрос только после подтверждения
+  - связать решение, запрос и применённое состояние в отчёте`;
+  const w = createWorkspace();
+  try {
+    w.applyWorkerTimerApiState(w.operationState);
+    await w.activateWorkerTimer('preparation');
+    assert.equal(w.controls.switches.length, 0);
+    assert.equal(w.preparationConfirm.value.operation, w.operationId);
+    w.closePreparationConfirm('continued');
+    assert.equal(w.activeWorkerTimerId.value, w.operationId);
+    assert.equal(w.controls.switches.length, 0);
+    await w.activateWorkerTimer('preparation');
+    const action = w.preparationConfirm.value.action.id;
+    const switching = w.confirmPreparation();
+    await w.confirmPreparation();
+    assert.equal(w.controls.switches.length, 1);
+    w.controls.switches[0].resolve({ ...w.breakState, activeTimer: { timerType: 'preparation', startedAtTs: 23456 } });
+    await switching;
+    assert.equal(w.activeWorkerTimerId.value, 'preparation');
+    assert.deepEqual(Array.from(w.events.filter(e => e.action === action && e.phase), e => e.phase),
+      ['opened', 'confirmed', 'sent', 'applied']);
+  } finally { w.stop(); }
+});
+
+test('invalidates preparation confirmation when the original session changes', async function testStalePreparation() {
+  `Проверяем актуальность подтверждения:
+  - открыть диалог для текущей операции
+  - получить с сервера другое время начала той же операции
+  - закрыть диалог и сохранить обновлённую операцию`;
+  const w = createWorkspace();
+  try {
+    w.applyWorkerTimerApiState(w.operationState);
+    await w.activateWorkerTimer('preparation');
+    w.applyWorkerTimerApiState({ ...w.operationState, activeTimer: { ...w.operationState.activeTimer, startedAtTs: 54321 } });
+    await w.confirmPreparation();
+    assert.equal(w.preparationConfirm.value, null);
+    assert.equal(w.controls.switches.length, 0);
+    assert.equal(w.workerTimers.value[w.operationId].startedAtMs, 54321);
   } finally { w.stop(); }
 });

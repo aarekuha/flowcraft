@@ -19,7 +19,7 @@ export function buildApiUrl(path: string): string {
   return `${API_BASE_URL}${path}`;
 }
 
-export async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+export async function apiFetch(path: string, init?: RequestInit, actionId?: number): Promise<Response> {
   const owner = diagnosticUser();
   const route = diagnosticRequestPath(path);
   const started = performance.now();
@@ -28,14 +28,14 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
     const response = await fetch(buildApiUrl(path), { credentials: "include", ...init });
     if (route && ["GET", "POST", "PUT", "PATCH", "DELETE"].includes(method)) {
       const requestId = response.headers.get("x-timer-request-id");
-      recordDiagnostic({ kind: "request", path: route, method: method as DiagnosticEvent["method"], status: response.status,
+      recordDiagnostic({ kind: "request", action_id: actionId, path: route, method: method as DiagnosticEvent["method"], status: response.status,
         duration_ms: Math.round(performance.now() - started),
         ...(/^[a-f0-9]{32}$/.test(requestId ?? "") ? { request_id: requestId! } : {}),
       }, owner);
     }
     return response;
   } catch (error) {
-    if (route) recordDiagnostic({ kind: "request", path: route, status: 0, duration_ms: Math.round(performance.now() - started) }, owner);
+    if (route) recordDiagnostic({ kind: "request", action_id: actionId, path: route, status: 0, duration_ms: Math.round(performance.now() - started) }, owner);
     throw error;
   }
 }
