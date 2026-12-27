@@ -1903,13 +1903,14 @@ def test_update_order_rejects_assignment_change_in_quality_control(
     )
 
 
-def test_admin_changes_quantity_in_work_without_spent_time(
+def test_first_transfer_to_work_locks_quantity_without_timers(
     client: TestClient,
 ) -> None:
     """
-    Проверяем изменение количества администратором в работе:
-    - взять заказ без учтенного времени в работу
-    - сохранить новое количество через форму назначений
+    Проверяем запрет изменения количества без запуска таймеров:
+    - передать заказ в работу и отклонить правку администратора
+    - вернуть заказ в крой и сохранить запрет
+    - повторить переход через созданные и проверить исходное количество
     """
     author = create_author_user(client)
     worker = create_worker_user(client, name="Валерия Иванова")
@@ -1933,34 +1934,43 @@ def test_admin_changes_quantity_in_work_without_spent_time(
     assert create_response.status_code == 201
     order_id = create_response.json()["id"]
 
+    order_url = f"/api/orders/{order_id}"
+    update = {
+        "quantity": 4,
+        "estimated_minutes": 240,
+        "assignments": [
+            {"operation_id": operation_id, "worker_user_id": worker["id"]}
+            for operation_id in leaf_ids
+        ],
+    }
+
+    def check_locked() -> None:
+        detail = client.get(order_url).json()
+        assert detail["has_spent_time"] is False
+        assert detail["quantity_change_allowed"] is False
+        assert client.put(f"{order_url}/assignments", json=update).status_code == 422
+        assert client.get(order_url).json()["quantity"] == 3
+
     move_order_to_in_work(client, order_id)
-
-    update_response = client.put(
-        f"/api/orders/{order_id}/assignments",
-        json={
-            "quantity": 4,
-            "estimated_minutes": 240,
-            "assignments": [
-                {"operation_id": leaf_ids[0], "worker_user_id": worker["id"]},
-                {"operation_id": leaf_ids[1], "worker_user_id": worker["id"]},
-                {"operation_id": leaf_ids[2], "worker_user_id": worker["id"]},
-            ],
-        },
-    )
-
-    assert update_response.status_code == 200
-    assert update_response.json()["quantity"] == 4
+    check_locked()
+    for stage in ("cutting", "created", "cutting"):
+        result = client.patch(
+            f"{order_url}/production-stage", json={"production_stage": stage}
+        )
+        assert result.status_code == 200
+        assert result.json()["quantity_change_allowed"] is False
+        check_locked()
 
 
-def test_update_order_rejects_quantity_change_after_first_cutting_timer(
+def test_only_admin_changes_quantity_with_cutting_time(
     client: TestClient,
     db_session: sessionmaker[Session],
 ) -> None:
     """
-    Проверяем блокировку количества после первого таймера кроя:
-    - разрешить изменение количества в крое до запуска таймера
-    - отклонить правку администратора и бригадира при работающем таймере
-    - сохранить блокировку после остановки таймера
+    Проверяем изменение количества с трудозатратами в крое:
+    - разрешить правку администратору при работающем и остановленном таймере
+    - отклонить обе правки бригадира
+    - запретить изменение после перехода в работу
     """
     author = create_author_user(client, name="Автор изменения количества")
     worker = create_worker_user(client, name="Закройщик количества")
@@ -2053,8 +2063,13 @@ def test_update_order_rejects_quantity_change_after_first_cutting_timer(
         session.close()
 
     order_detail = client.get(f"/api/orders/{order_id}").json()
-    assert order_detail["quantity_change_allowed"] is False
-    assert client.put(update_url, json=update).status_code == 422
+    assert order_detail["has_spent_time"] is True
+    assert order_detail["quantity_change_allowed"] is True
+    saved = client.put(update_url, json=update)
+    assert saved.status_code == 200
+    assert saved.json()["quantity"] == 5
+    assert saved.json()["quantity_change_allowed"] is True
+    update["quantity"] = 6
 
     setup_response = client.post(
         "/api/auth/setup-password",
@@ -2065,6 +2080,8 @@ def test_update_order_rejects_quantity_change_after_first_cutting_timer(
     )
     assert setup_response.status_code == 200
 
+    detail = client.get(f"/api/orders/{order_id}").json()
+    assert detail["quantity_change_allowed"] is False
     assert client.put(update_url, json=update).status_code == 422
 
     session = db_session()
@@ -2072,23 +2089,35 @@ def test_update_order_rejects_quantity_change_after_first_cutting_timer(
         stored_timer_session = session.scalars(
             select(TimerSession).where(TimerSession.id == timer_session_id)
         ).one()
+        assert stored_timer_session.ended_at is None
         stored_timer_session.ended_at = 2_000
         session.commit()
     finally:
         session.close()
 
     assert client.put(update_url, json=update).status_code == 422
-    assert client.get(f"/api/orders/{order_id}").json()["quantity"] == 4
+    assert client.get(f"/api/orders/{order_id}").json()["quantity"] == 5
+    login = client.post(
+        "/api/auth/login",
+        json={"phone": "+79990000001", "password": "password123"},
+    )
+    assert login.status_code == 200
+    saved = client.put(update_url, json=update)
+    assert saved.status_code == 200
+    assert saved.json()["quantity"] == 6
+    assert saved.json()["has_spent_time"] is True
+    assert saved.json()["quantity_change_allowed"] is True
     in_work_response = client.patch(
         f"/api/orders/{order_id}/production-stage",
         json={"production_stage": "in_work"},
     )
     assert in_work_response.status_code == 200
+    assert in_work_response.json()["quantity_change_allowed"] is False
 
     forbidden_update_response = client.put(
         f"/api/orders/{order_id}/assignments",
         json={
-            "quantity": 6,
+            "quantity": 7,
             "estimated_minutes": 360,
             "assignments": assignments,
         },

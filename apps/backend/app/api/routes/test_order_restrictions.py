@@ -118,7 +118,8 @@ def test_return_to_cutting_requires_admin(
 @pytest.mark.parametrize(
     "role, stage, sewing, qc, completed, expected",
     [
-        ("admin", "in_work", 5, None, None, 200),
+        ("admin", "in_work", 5, None, None, 422),
+        ("admin", "cutting", None, None, None, 200),
         ("brigadier", "in_work", None, None, None, 422),
         ("brigadier", "in_work", 5, None, None, 422),
         ("brigadier", "cutting", None, None, None, 200),
@@ -139,9 +140,9 @@ def test_quantity_permissions_preserve_brigadier_rules(
 ) -> None:
     """
     Проверяем количество в зависимости от роли и стадии:
-    - администратор меняет количество в работе даже после начала пошива
-    - бригадир меняет количество только в крое до начала пошива
-    - изменение количества в ОТК и выполненных недоступно
+    - разрешить обеим ролям изменение в крое до начала пошива
+    - запретить изменение в работе, на ОТК и после завершения
+    - проверить соответствие разрешения в карточке результату сохранения
     """
     client, session, app = order_api
     app.dependency_overrides[get_authenticated_session] = lambda: SimpleNamespace(
@@ -154,6 +155,8 @@ def test_quantity_permissions_preserve_brigadier_rules(
     order.quality_control_at = qc
     order.completed_at = completed
     session.commit()
+    detail = client.get("/orders/1").json()
+    assert detail["quantity_change_allowed"] is (expected == 200)
     result = client.put(
         "/orders/1/assignments",
         json={

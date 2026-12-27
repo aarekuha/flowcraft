@@ -15,6 +15,7 @@ from app.models.work_shift import WorkShift
 from app.schemas.order import (
     WorkOrderDeletedStatusUpdate,
     WorkOrderMergeRequest,
+    WorkOrderProductionStageUpdate,
     WorkOrderSplitRequest,
 )
 from app.schemas.timer import TimerType
@@ -98,6 +99,7 @@ def _create_order_graph(
             estimated_minutes=estimated_minutes,
             total_spent_seconds=0,
             production_stage="in_work",
+            has_entered_work=True,
             created_at=1,
             updated_at=1,
             sewing_started_at=sewing_started_at,
@@ -195,6 +197,29 @@ def test_split_order_creates_family_and_distributes_seconds(
         assert {order.sewing_started_at for order in split_orders} == {5}
     finally:
         session.close()
+
+
+def test_split_parts_returned_to_cutting_keep_quantity_locked(
+    db_session: sessionmaker[Session],
+) -> None:
+    """
+    Проверяем запрет ручного изменения количества у частей заказа:
+    - разделить заказ в работе без запуска таймеров
+    - вернуть обе части в крой и проверить запрет для администратора
+    """
+    _, order_id = _create_order_graph(db_session, quantity=4)
+    with db_session() as session:
+        service = OrderService(session)
+        parts = service.split_order(order_id, WorkOrderSplitRequest(source_quantity=2))
+        for part in (parts.source, parts.created):
+            returned = service.update_order_production_stage(
+                part.id,
+                WorkOrderProductionStageUpdate.model_validate(
+                    {"production_stage": "cutting"}
+                ),
+                is_admin=True,
+            )
+            assert returned.quantity_change_allowed is False
 
 
 def test_split_family_uses_next_number_for_any_part(
