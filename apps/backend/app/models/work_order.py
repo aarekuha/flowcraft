@@ -115,6 +115,7 @@ class WorkOrder(Base):
         default="created",
         index=True,
     )
+    has_entered_work: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     cutting_started_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

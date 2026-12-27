@@ -672,6 +672,7 @@ class OrderService:
             total_spent_seconds=0,
             cutting_spent_seconds=0,
             production_stage=WorkOrderProductionStage(order.production_stage),
+            has_entered_work=True,
             created_at=now,
             updated_at=now,
             cutting_started_at=order.cutting_started_at,
@@ -1068,7 +1069,7 @@ class OrderService:
         quantity_changed = payload.quantity != order.quantity
         if quantity_changed:
             self._validate_order_assignments_can_be_changed(order)
-            stage_error = self._quantity_change_stage_error(order, is_admin=is_admin)
+            stage_error = self._quantity_change_stage_error(order)
             if stage_error:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1104,18 +1105,22 @@ class OrderService:
             )
 
         if quantity_changed:
-            updated_id = self.session.scalar(
-                update(WorkOrder)
-                .where(
-                    WorkOrder.id == order.id,
-                    WorkOrder.quantity == order.quantity,
-                    WorkOrder.production_stage == order.production_stage,
-                    WorkOrder.deleted_at.is_(None),
-                    WorkOrder.quality_control_at.is_(None),
-                    WorkOrder.completed_at.is_(None),
-                    ~self._spent_time_exists(order.id),
+            quantity_update = update(WorkOrder).where(
+                WorkOrder.id == order.id,
+                WorkOrder.quantity == order.quantity,
+                WorkOrder.production_stage == WorkOrderProductionStage.CUTTING.value,
+                WorkOrder.has_entered_work.is_(False),
+                WorkOrder.sewing_started_at.is_(None),
+                WorkOrder.deleted_at.is_(None),
+                WorkOrder.quality_control_at.is_(None),
+                WorkOrder.completed_at.is_(None),
+            )
+            if not is_admin:
+                quantity_update = quantity_update.where(
+                    ~self._spent_time_exists(order.id)
                 )
-                .values(quantity=payload.quantity)
+            updated_id = self.session.scalar(
+                quantity_update.values(quantity=payload.quantity)
                 .returning(WorkOrder.id)
                 .execution_options(synchronize_session=False)
             )
@@ -1248,7 +1253,7 @@ class OrderService:
         current_stage = WorkOrderProductionStage(order.production_stage)
         target_stage = payload.production_stage
         if current_stage == target_stage:
-            return self.get_order(order.id)
+            return self.get_order(order.id, is_admin=is_admin)
 
         if (
             current_stage == WorkOrderProductionStage.IN_WORK
@@ -1303,13 +1308,15 @@ class OrderService:
             )
 
         order.production_stage = target_stage.value
+        if target_stage == WorkOrderProductionStage.IN_WORK:
+            order.has_entered_work = True
         order.updated_at = now
         if order.planning_excluded_at is None:
             PlanningQueueService(self.session).bump_revision()
 
         self.session.commit()
         self.session.refresh(order)
-        return self.get_order(order.id)
+        return self.get_order(order.id, is_admin=is_admin)
 
     def update_order_deleted_status(
         self,
@@ -1883,18 +1890,13 @@ class OrderService:
                 detail="Order cannot be changed after time has been spent.",
             )
 
-    def _quantity_change_stage_error(
-        self, order: WorkOrder, *, is_admin: bool
-    ) -> str | None:
-        if (
-            is_admin
-            and order.production_stage == WorkOrderProductionStage.IN_WORK.value
-        ):
-            return None
+    def _quantity_change_stage_error(self, order: WorkOrder) -> str | None:
         if order.production_stage != WorkOrderProductionStage.CUTTING.value:
             return "Order quantity can only be changed during cutting stage."
         if order.sewing_started_at is not None:
             return "Order quantity cannot be changed after sewing has started."
+        if order.has_entered_work:
+            return "После передачи заказа в работу изменить количество изделий нельзя."
         return None
 
     def _order_assignments_changed(
@@ -2324,8 +2326,8 @@ class OrderService:
             order.deleted_at is None
             and order.completed_at is None
             and order.quality_control_at is None
-            and self._quantity_change_stage_error(order, is_admin=is_admin) is None
-            and not has_spent_time
+            and self._quantity_change_stage_error(order) is None
+            and (is_admin or not has_spent_time)
         )
         return WorkOrderDetail(
             id=order.id,

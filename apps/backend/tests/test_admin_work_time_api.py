@@ -228,12 +228,12 @@ def test_admin_creates_updates_and_deletes_operation_time(
         session.close()
 
 
-def test_quantity_lock_follows_current_order_time(
+def test_brigadier_quantity_lock_follows_current_cutting_time(
     client: TestClient, db_session: sessionmaker[Session]
 ) -> None:
     """
-    Проверяем блокировку количества по действующим списаниям:
-    - внести единственное списание и отклонить правку администратора
+    Проверяем блокировку количества для бригадира по действующим списаниям:
+    - внести единственное списание в крое и отклонить правку бригадира
     - перенести время и разрешить правку только у исходного заказа
     - удалить время и разрешить правку у принимающего заказа
     """
@@ -241,9 +241,10 @@ def test_quantity_lock_follows_current_order_time(
     with db_session() as session:
         source_order = session.get(WorkOrder, source)
         assert source_order is not None
+        source_order.production_stage = "cutting"
         target = WorkOrder(
             order_number="FC-TIME-2", product_id=source_order.product_id,
-            quantity=4, production_stage="in_work", created_at=1, updated_at=1,
+            quantity=4, production_stage="cutting", created_at=1, updated_at=1,
         )
         session.add(target)
         session.flush()
@@ -253,15 +254,26 @@ def test_quantity_lock_follows_current_order_time(
         ))
         session.commit()
 
+    user = client.post(
+        "/api/users",
+        json={
+            "name": "Бригадир кроя",
+            "phone": "+79990000202",
+            "roles": ["brigadier"],
+            "is_active": True,
+        },
+    )
+    assert user.status_code == 201
+
     def check_quantity(order_id: int, allowed: bool) -> None:
         order_url = f"/api/orders/{order_id}"
-        detail = client.get(order_url).json()
+        detail = brigadier.get(order_url).json()
         assert detail["quantity_change_allowed"] is allowed
         assignments = [
             {"operation_id": regular, "worker_user_id": None},
             {"operation_id": cutting, "worker_user_id": None},
         ]
-        result = client.put(
+        result = brigadier.put(
             f"{order_url}/assignments", json={"quantity": 5, "assignments": assignments}
         )
         assert result.status_code == (200 if allowed else 422), result.text
@@ -277,20 +289,25 @@ def test_quantity_lock_follows_current_order_time(
         **interval, "order_id": source, "worker_user_id": worker,
     })
     assert created.status_code == 201
-    check_quantity(source, allowed=False)
-    url = f"{intervals}/{created.json()['id']}"
-    moved = client.patch(url, json={
-        **interval, "order_id": target_id,
-        "expected_updated_at": created.json()["updated_at"],
-    })
-    assert moved.status_code == 200
-    check_quantity(source, allowed=True)
-    check_quantity(target_id, allowed=False)
-    assert client.delete(
-        url, params={"expected_updated_at": moved.json()["updated_at"]}
-    ).status_code == 204
-
-    check_quantity(target_id, allowed=True)
+    with TestClient(client.app) as brigadier:
+        setup = brigadier.post(
+            "/api/auth/setup-password",
+            json={"phone": user.json()["phone"], "new_password": "password123"},
+        )
+        assert setup.status_code == 200
+        check_quantity(source, allowed=False)
+        url = f"{intervals}/{created.json()['id']}"
+        moved = client.patch(url, json={
+            **interval, "order_id": target_id,
+            "expected_updated_at": created.json()["updated_at"],
+        })
+        assert moved.status_code == 200
+        check_quantity(source, allowed=True)
+        check_quantity(target_id, allowed=False)
+        assert client.delete(
+            url, params={"expected_updated_at": moved.json()["updated_at"]}
+        ).status_code == 204
+        check_quantity(target_id, allowed=True)
 
 
 def test_admin_recalculates_order_start_times_after_deleting_earliest_operation(
